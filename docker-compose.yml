@@ -1,0 +1,67 @@
+# E3 · Solución BI con Metabase sobre el PostgreSQL de la E2.
+#
+#   docker compose up -d metabase            -> levanta Metabase en http://localhost:3000
+#   docker compose run --rm bi-sql           -> crea/actualiza las vistas del esquema bi
+#   docker compose run --rm bi-setup         -> configura Metabase (conexión, preguntas y tableros)
+#
+# Todas las credenciales vienen del archivo .env (no versionado). Ver .env.example.
+name: evaluacion3
+
+services:
+  metabase:
+    image: metabase/metabase:v0.65.8   # versión fija para que la solución sea reproducible
+    ports:
+      - "${MB_PORT:-3000}:3000"
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db   # base interna de Metabase (H2) en un volumen
+      MB_SITE_LOCALE: es
+      MB_ANON_TRACKING_ENABLED: "false"
+      MB_CHECK_FOR_UPDATES: "false"
+      JAVA_TIMEZONE: America/Santiago
+    volumes:
+      - metabase-data:/metabase-data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail -s http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    restart: unless-stopped
+
+  # Cliente psql para aplicar los SQL del proyecto (vistas bi, reset y restauración).
+  bi-sql:
+    image: postgres:18
+    profiles: ["herramientas"]
+    env_file: .env
+    environment:
+      PGHOST: ${PG_HOST}
+      PGPORT: ${PG_PORT}
+      PGDATABASE: ${PG_DB}
+      PGUSER: ${PG_ADMIN_USER}
+      PGPASSWORD: ${PG_ADMIN_PASSWORD}
+    volumes:
+      - ./sql:/sql:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    entrypoint: ["psql", "-X", "-q"]
+    command: ["-f", "/sql/01_bi_vistas.sql"]
+
+  # Configura Metabase por su API: crea admin, conexión de solo lectura, preguntas y los 3 tableros DAR.
+  bi-setup:
+    image: python:3.12-alpine
+    profiles: ["herramientas"]
+    env_file: .env
+    environment:
+      MB_URL: http://metabase:3000
+    volumes:
+      - ./metabase:/app:ro
+    working_dir: /app
+    command: ["python", "-u", "setup_metabase.py"]
+    depends_on:
+      metabase:
+        condition: service_healthy
+
+volumes:
+  metabase-data:
