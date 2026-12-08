@@ -94,7 +94,18 @@ def registrar_bd():
 
 def consultar(bd, sql):
     r = api("POST", "/api/dataset", {"database": bd, "type": "native", "native": {"query": sql}})
+    if r.get("error") or r.get("status") == "failed":
+        sys.exit(f"La consulta a PostgreSQL falló: {str(r.get('error'))[:300]}")
     return [fila[0] for fila in r["data"]["rows"]]
+
+
+def verificar_bd(bd):
+    """Antes de tocar los tableros, confirma que PostgreSQL responde y que existen las vistas bi."""
+    r = api("POST", "/api/dataset", {"database": bd, "type": "native",
+                                     "native": {"query": "SELECT COUNT(*) FROM bi.v_kpi_ficha"}})
+    if r.get("error") or r.get("status") == "failed":
+        sys.exit("No se pudo leer PostgreSQL (¿está encendido? ¿se ejecutó bi-sql?). "
+                 f"No se modificó ningún tablero. Detalle: {str(r.get('error'))[:300]}")
 
 
 def nueva_coleccion():
@@ -242,22 +253,17 @@ def navegacion(ids, actual, descripcion):
 def construir(bd, col):
     ids = {k: api("POST", "/api/dashboard", {"name": n, "collection_id": col, "description": d})["id"]
            for k, n, d in (
-               ("dash", "1 · Dashboard ejecutivo", "Estado general de los 6 KPIs: valor actual, meta, tendencia y semáforo."),
-               ("ana", "2 · Analysis", "Exploración con filtros por indicador, banco, año, región y combustible."),
+               ("dash", "1 · Dashboard ejecutivo", "Estado general de los 4 KPIs: valor actual, meta, tendencia y semáforo."),
+               ("ana", "2 · Analysis", "Exploración con filtros por indicador, banco, año y región."),
                ("rep", "3 · Reporting", "Detalle que respalda cada KPI, con descarga CSV/XLSX en cada tabla."))}
 
     # Listas de los filtros (las dimensiones se conservan aunque la demo parta con los hechos vacíos)
     indicadores = [["ROA", "ROA · Rentabilidad sobre activos"], ["ROE", "ROE · Rentabilidad sobre patrimonio"],
-                   ["APALANCAMIENTO", "Apalancamiento"], ["PCT_ERNC_CAPACIDAD", "% ERNC capacidad"],
-                   ["COBERTURA_EXPORTADORA", "Cobertura exportadora"],
-                   ["CV_PRECIO_COMBUSTIBLE", "CV precio combustible"]]
+                   ["APALANCAMIENTO", "Apalancamiento"], ["PCT_ERNC_CAPACIDAD", "% ERNC capacidad"]]
     bancos = consultar(bd, "SELECT DISTINCT banco FROM bi.v_kpi_banco_anual ORDER BY 1") or \
         ["BANCO BICE", "BANCO DE CHILE", "BANCO DE CRÉDITO E INVERSIONES", "BANCO DEL ESTADO DE CHILE",
          "BANCO SANTANDER-CHILE"]
-    regiones = ["NACIONAL"] + (consultar(bd, "SELECT DISTINCT region FROM bi.v_capacidad_tecnologia "
-                                             "UNION SELECT DISTINCT region FROM bi.v_precio_estacion ORDER BY 1") or [])
-    combustibles = consultar(bd, "SELECT DISTINCT combustible FROM bi.v_precio_estacion ORDER BY 1") or \
-        ["93", "95", "97", "A93", "A95", "A97", "ADI", "AKE", "DI", "GLP", "GNC", "KE"]
+    regiones = ["NACIONAL"] + (consultar(bd, "SELECT DISTINCT region FROM bi.v_capacidad_tecnologia ORDER BY 1") or [])
 
     def pestanas(dash_id):
         return {t["name"]: f"{t['id']}" for t in api("GET", f"/api/dashboard/{dash_id}").get("tabs", [])}
@@ -268,7 +274,6 @@ def construir(bd, col):
         parametro("banco", "Banco", "text", bancos),
         parametro("anio_desde", "Desde el año", "number"),
         parametro("region", "Región", "text", regiones),
-        parametro("combustible", "Combustible", "text", combustibles),
     ]
     r_fichas = pregunta(bd, col, "Fichas de los KPIs", """
         SELECT orden AS "N°", kpi AS "KPI", objetivo AS "Objetivo", formula AS "Fórmula", fuente AS "Fuente",
@@ -301,31 +306,6 @@ def construir(bd, col):
         FROM bi.v_capacidad_tecnologia
         WHERE 1=1 [[AND anio_servicio >= {{anio_desde}}]] [[AND ({{region}} = 'NACIONAL' OR region = {{region}})]]
         ORDER BY 1 DESC, 5 DESC""", tags_=tags("anio_desde", "region"))
-    r_comercio = pregunta(bd, col, "Comercio exterior de combustibles por mes", """
-        SELECT cierre_mes AS "Cierre de mes", flujo AS "Flujo", producto AS "Producto",
-               cantidad_kn AS "Cantidad (KN)", cif AS "CIF"
-        FROM bi.v_comercio_mensual WHERE 1=1 [[AND anio >= {{anio_desde}}]]
-        ORDER BY 1 DESC, 2, 4 DESC""", tags_=tags("anio_desde"))
-    r_estaciones = pregunta(bd, col, "Precios por estación (última fecha), del más barato al más caro", """
-        SELECT fecha AS "Fecha", region AS "Región", distribuidor AS "Distribuidor", codigo_estacion AS "Estación",
-               combustible AS "Combustible", unidad AS "Unidad", precio AS "Precio",
-               dif_vs_promedio_region_pct AS "Dif. vs promedio región %", fecha_actualizacion AS "Actualizado"
-        FROM bi.v_precio_estacion
-        WHERE fecha = (SELECT MAX(fecha) FROM bi.v_precio_estacion)
-          [[AND ({{region}} = 'NACIONAL' OR region = {{region}})]] [[AND combustible = {{combustible}}]]
-        ORDER BY combustible, precio""", "table",
-        {"table.column_formatting": [
-            {"id": 0, "columns": ["Dif. vs promedio región %"], "type": "range",
-             "colors": [VERDE, "#FFFFFF", ROJO], "min_type": None, "max_type": None}]},
-        tags_=tags("region", "combustible"))
-    r_precio_resumen = pregunta(bd, col, "Resumen diario de precios por combustible y región", """
-        SELECT fecha AS "Fecha", combustible AS "Combustible", region AS "Región", n_estaciones AS "Estaciones",
-               precio_promedio AS "Promedio", precio_mediana AS "Mediana", precio_min AS "Mínimo",
-               precio_max AS "Máximo", cv_pct AS "CV %", brecha_pct AS "Brecha %", semaforo AS "Semáforo"
-        FROM bi.v_precio_resumen
-        WHERE 1=1 [[AND region = {{region}}]] [[AND combustible = {{combustible}}]]
-        ORDER BY 1 DESC, 2, 3""", "table", {"table.column_formatting": formato_semaforo("Semáforo")},
-        tags_=tags("region", "combustible"))
     r_auditoria = pregunta(bd, col, "Auditoría del ETL (cada tarea de Airflow)", """
         SELECT inicio_chile AS "Inicio", dag_id AS "DAG", task_id AS "Tarea", fuente AS "Fuente", capa AS "Capa",
                estado AS "Estado", intento AS "Intento", filas_leidas AS "Leídas", filas_cargadas AS "Cargadas",
@@ -338,14 +318,13 @@ def construir(bd, col):
             {"id": 1, "columns": ["Estado"], "type": "single", "operator": "=", "value": "failed",
              "color": ROJO, "highlight_row": True}]})
 
-    r = Tablero(ids["rep"], p_rep, ["KPIs y fichas", "Banca", "Energía", "Combustibles", "Auditoría ETL"])
-    for pest in ("KPIs y fichas", "Banca", "Energía", "Combustibles", "Auditoría ETL"):
+    r = Tablero(ids["rep"], p_rep, ["KPIs y fichas", "Banca", "Energía", "Auditoría ETL"])
+    for pest in ("KPIs y fichas", "Banca", "Energía", "Auditoría ETL"):
         r.en(pest).texto(navegacion(ids, "rep", f"Pestaña **{pest}**. Cada tabla se descarga en CSV, XLSX o JSON "
                                     "desde su menú (⋯ → Descargar resultados)."), alto=2)
     r.en("KPIs y fichas").agregar(r_fichas, 24, 6).salto().agregar(r_serie, 24, 7)
     r.en("Banca").agregar(r_banco_kpi, 24, 7).salto().agregar(r_finanzas, 24, 7)
-    r.en("Energía").agregar(r_capacidad, 24, 7).salto().agregar(r_comercio, 24, 7)
-    r.en("Combustibles").agregar(r_estaciones, 24, 8).salto().agregar(r_precio_resumen, 24, 7)
+    r.en("Energía").agregar(r_capacidad, 24, 7)
     r.en("Auditoría ETL").agregar(r_auditoria, 24, 10)
     r.guardar()
     tab_rep = pestanas(ids['rep'])
@@ -358,7 +337,6 @@ def construir(bd, col):
         parametro("anio", "Año de corte", "number"),
         parametro("anio_desde", "Desde el año", "number", default=2010),
         parametro("region", "Región", "text", regiones, "NACIONAL", requerido=True),
-        parametro("combustible", "Combustible", "text", combustibles, "DI", requerido=True),
     ]
     ficha = pregunta(bd, col, "Ficha del KPI seleccionado", """
         SELECT kpi AS "KPI", objetivo AS "Objetivo", formula AS "Fórmula", fuente AS "Fuente",
@@ -421,67 +399,19 @@ def construir(bd, col):
         WHERE 1=1 [[AND ({{region}} = 'NACIONAL' OR region = {{region}})]]
         GROUP BY 1 ORDER BY 2 DESC""", "row",
         {"graph.dimensions": ["tecnologia"], "graph.metrics": ["mw"]}, tags_=tags("region"))
-    comercio = pregunta(bd, col, "Importaciones vs exportaciones (KN) y cobertura", """
-        SELECT anio::TEXT AS anio, importaciones_kn AS "Importaciones", exportaciones_kn AS "Exportaciones",
-               cobertura_pct AS "Cobertura %"
-        FROM bi.v_comercio_anual WHERE cobertura_pct IS NOT NULL [[AND anio >= {{anio_desde}}]] ORDER BY 1""", "combo",
-        {"graph.dimensions": ["anio"], "graph.metrics": ["Importaciones", "Exportaciones", "Cobertura %"],
-         "series_settings": {"Importaciones": {"display": "bar"}, "Exportaciones": {"display": "bar"},
-                             "Cobertura %": {"display": "line", "axis": "right", "color": ROJO}}},
-        tags_=tags("anio_desde"))
-    productos = pregunta(bd, col, "Productos más importados (último año completo, KN)", """
-        SELECT producto, SUM(cantidad_kn) AS kn FROM bi.v_comercio_mensual
-        WHERE flujo = 'Importación'
-          AND anio = (SELECT MAX(anio) FROM bi.v_comercio_anual WHERE cobertura_pct IS NOT NULL)
-        GROUP BY 1 ORDER BY 2 DESC LIMIT 10""", "row",
-        {"graph.dimensions": ["producto"], "graph.metrics": ["kn"]})
-
-    cv_comb = pregunta(bd, col, "Dispersión (CV %) por combustible, última fecha", """
-        SELECT combustible, cv_pct AS "CV %", semaforo FROM bi.v_precio_resumen
-        WHERE region = {{region}} AND fecha = (SELECT MAX(fecha) FROM bi.v_precio_resumen)
-        ORDER BY 2 DESC""", "bar",
-        {"graph.dimensions": ["combustible"], "graph.metrics": ["CV %"], "graph.show_values": True,
-         "graph.show_goal": True, "graph.goal_value": 5.0, "graph.goal_label": "Meta 5%"},
-        tags_=tags("region", requeridos={"region": "NACIONAL"}))
-    cv_tiempo = pregunta(bd, col, "Evolución del CV del combustible seleccionado", """
-        SELECT fecha, cv_pct AS "CV %", brecha_pct AS "Brecha máx-mín %" FROM bi.v_precio_resumen
-        WHERE region = {{region}} AND combustible = {{combustible}} ORDER BY 1""", "line",
-        linea("fecha", ["CV %", "Brecha máx-mín %"], meta=5),
-        tags_=tags("region", "combustible", requeridos={"region": "NACIONAL", "combustible": "DI"}))
-    precio_region = pregunta(bd, col, "Precio promedio por región (última fecha)", """
-        SELECT region, precio_promedio AS "Precio promedio", cv_pct AS "CV %" FROM bi.v_precio_resumen
-        WHERE region <> 'NACIONAL' AND combustible = {{combustible}}
-          AND fecha = (SELECT MAX(fecha) FROM bi.v_precio_resumen)
-        ORDER BY 2""", "row",
-        {"graph.dimensions": ["region"], "graph.metrics": ["Precio promedio"], "graph.show_values": True,
-         "click_behavior": {"type": "link", "linkType": "url",
-                            "linkTemplate": f"/dashboard/{ids['rep']}?region={{{{region}}}}&tab={tab_rep['Combustibles']}"}},
-        tags_=tags("combustible", requeridos={"combustible": "DI"}),
-        descripcion="Clic en una región para ver sus estaciones en Reporting.")
-    marcas = pregunta(bd, col, "Participación de distribuidores (% de estaciones)", """
-        SELECT distribuidor, participacion_pct AS "% estaciones" FROM bi.v_participacion_distribuidor
-        WHERE fecha = (SELECT MAX(fecha) FROM bi.v_participacion_distribuidor)
-        ORDER BY 2 DESC LIMIT 10""", "row",
-        {"graph.dimensions": ["distribuidor"], "graph.metrics": ["% estaciones"], "graph.show_values": True})
-
-    a = Tablero(ids["ana"], p_ana, ["Banca", "Energía", "Combustibles"])
+    a = Tablero(ids["ana"], p_ana, ["Banca", "Energía"])
     m_ind = {"indicador": "indicador"}
-    for pest in ("Banca", "Energía", "Combustibles"):
+    for pest in ("Banca", "Energía"):
         a.en(pest).texto(navegacion(ids, "ana", f"Pestaña **{pest}**. Cambie los filtros de arriba para comparar "
                                     "y buscar la causa de las desviaciones del Dashboard."), alto=2)
     a.en("Banca").agregar(ficha, 24, 4, mapeo=m_ind)
-    a.en("Energía").agregar(fichas_tema("PCT_ERNC_CAPACIDAD", "COBERTURA_EXPORTADORA"), 24, 3)
-    a.en("Combustibles").agregar(fichas_tema("CV_PRECIO_COMBUSTIBLE"), 24, 3)
+    a.en("Energía").agregar(fichas_tema("PCT_ERNC_CAPACIDAD"), 24, 3)
     a.en("Banca").agregar(banca_linea, 14, 6).agregar(banca_barras, 10, 6).salto().agregar(banca_tabla, 24, 6)
-    a.en("Energía").agregar(ernc, 12, 6).agregar(capacidad_nueva, 12, 6).salto() \
-        .agregar(comercio, 12, 6).agregar(productos, 12, 6).salto().agregar(capacidad_tec, 24, 6)
-    a.en("Combustibles").agregar(cv_comb, 12, 6).agregar(cv_tiempo, 12, 6).salto() \
-        .agregar(precio_region, 12, 7).agregar(marcas, 12, 7)
+    a.en("Energía").agregar(ernc, 12, 6).agregar(capacidad_nueva, 12, 6).salto().agregar(capacidad_tec, 24, 6)
     a.guardar()
 
     tab_ana = pestanas(ids['ana'])
-    tema = {'ROA': 'Banca', 'ROE': 'Banca', 'APALANCAMIENTO': 'Banca', 'PCT_ERNC_CAPACIDAD': 'Energía',
-            'COBERTURA_EXPORTADORA': 'Energía', 'CV_PRECIO_COMBUSTIBLE': 'Combustibles'}
+    tema = {'ROA': 'Banca', 'ROE': 'Banca', 'APALANCAMIENTO': 'Banca', 'PCT_ERNC_CAPACIDAD': 'Energía'}
     tab_de = {k: tab_ana[v] for k, v in tema.items()}
     caso_tab = 'CASE indicador ' + ' '.join(f"WHEN '{k}' THEN '{v}'" for k, v in tab_de.items()) + ' END'
 
@@ -492,18 +422,15 @@ def construir(bd, col):
         "ROE": ("ROE del sistema bancario (%)", "%", 12),
         "APALANCAMIENTO": ("Apalancamiento del sistema (veces)", "veces", 11),
         "PCT_ERNC_CAPACIDAD": ("% ERNC en la capacidad instalada", "%", 50),
-        "COBERTURA_EXPORTADORA": ("Cobertura exportadora de combustibles (%)", "%", 5),
-        "CV_PRECIO_COMBUSTIBLE": ("Dispersión del precio del Diésel · CV (%)", "%", 5),
     }
     desde = {"PCT_ERNC_CAPACIDAD": 2005}
     escalares, tendencias = {}, {}
     for ind, (titulo, unidad, meta) in series.items():
         filtro = f" AND anio >= {desde[ind]}" if ind in desde else ""
         sql = f"SELECT fecha, valor FROM bi.v_kpi_serie WHERE indicador = '{ind}'{filtro} ORDER BY fecha"
-        menor_mejor = ind in ("APALANCAMIENTO", "CV_PRECIO_COMBUSTIBLE")
+        menor_mejor = ind == "APALANCAMIENTO"
         corto = {"ROA": "ROA sistema", "ROE": "ROE sistema", "APALANCAMIENTO": "Apalancamiento",
-                 "PCT_ERNC_CAPACIDAD": "% ERNC", "COBERTURA_EXPORTADORA": "Cobertura export.",
-                 "CV_PRECIO_COMBUSTIBLE": "CV Diésel"}[ind]
+                 "PCT_ERNC_CAPACIDAD": "% ERNC"}[ind]
         signo = "≤" if menor_mejor else "≥"
         escalares[ind] = pregunta(bd, col, f"{corto} · meta {signo} {meta}", sql, "smartscalar",
                                   {"scalar.field": "valor", "scalar.switch_positive_negative": menor_mejor},
@@ -540,10 +467,10 @@ def construir(bd, col):
     for ind in series:
         vis = {"click_behavior": {"type": "link", "linkType": "url",
                                   "linkTemplate": f"/dashboard/{ids['ana']}?indicador={ind}&tab={tab_de[ind]}"}}
-        d.agregar(escalares[ind], 4, 3, vis=vis)
+        d.agregar(escalares[ind], 6, 3, vis=vis)
     d.salto().agregar(estado, 24, 5).salto()
     for ind in series:
-        d.agregar(tendencias[ind], 8, 5, vis=link_ana)
+        d.agregar(tendencias[ind], 12, 5, vis=link_ana)
     d.guardar()
 
     return ids
@@ -553,6 +480,7 @@ def main():
     esperar_metabase()
     iniciar_sesion()
     bd = registrar_bd()
+    verificar_bd(bd)
     col = nueva_coleccion()
     ids = construir(bd, col)
     api("PUT", "/api/setting/custom-homepage", {"value": True}, ok_404=True)
