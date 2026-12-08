@@ -56,3 +56,7 @@ copy .env.example .env      # y completar (el .env local ya viene completo)
 
 Abrir http://localhost:3000 e ingresar con `MB_ADMIN_EMAIL` / `MB_ADMIN_PASSWORD` del `.env`.
 El script se puede repetir: manda la colección anterior a la papelera y la vuelve a crear.
+
+## Obtener Usuario y Contraseña
+En powersheel como administrador
+Select-String -Path C:\evaluacion_3.env -Pattern '^MB_ADMIN'
