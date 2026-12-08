@@ -1,3 +1,4 @@
+
 # E3 · INF-522 · Solución BI con estructura DAR (Metabase + PostgreSQL)
 
 Continuación de la E2 (`C:\airflow-docker`): los datos que el ETL en Airflow carga a PostgreSQL
@@ -59,4 +60,6 @@ El script se puede repetir: manda la colección anterior a la papelera y la vuel
 
 ## Obtener Usuario y Contraseña
 En powersheel como administrador
+```
 Select-String -Path C:\evaluacion_3.env -Pattern '^MB_ADMIN'
+```
